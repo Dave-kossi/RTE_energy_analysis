@@ -1,5 +1,8 @@
-streamlit>=1.56.0
-pandas>=3.0.0
-plotly>=6.0.0
-numpy>=1.26.0
-requests>=2.31.0
+streamlit>=1.40
+pandas>=2.2
+numpy>=1.26
+plotly>=5.20
+requests>=2.31
+lightgbm>=4.3
+holidays>=0.50
+pytest>=8.0

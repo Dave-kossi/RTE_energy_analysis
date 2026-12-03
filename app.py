@@ -1,477 +1,252 @@
 """
- Analyse Interactive du Réseau de Transport d'Électricité (RTE) France
- Données: Production, Consommation, Émissions CO2, Échanges transfrontaliers
+Dashboard énergétique RTE France : analyse, prévision J+1 et détection d'anomalies.
+
+Source principale : API éCO2mix de RTE (plateforme ODRÉ), sans clé.
+Secours : import d'un CSV éCO2mix si l'API est indisponible.
+Lancement : streamlit run app.py
 """
+from datetime import date, timedelta
 
-# =============================================================================
-# 1. IMPORTS - Bibliothèques nécessaires
-# =============================================================================
-import streamlit as st       # Interface web interactive
-import pandas as pd       # Manipulation de données
-import plotly.express as px # Graphiques interactifs
-import plotly.graph_objects as go # Graphiques personnalisés
+import pandas as pd
+import plotly.express as px
+import plotly.graph_objects as go
+import streamlit as st
 
-# =============================================================================
-# 2. CONFIGURATION DE LA PAGE
-# =============================================================================
-# Définition du titre, layout large et icône ⚡
-st.set_page_config(
-    page_title="EDA RTE France", 
-    layout="wide"
-)
+from src.anomalies import detect_anomalies
+from src.backtest import forecast_next_day, interval_scores, rolling_backtest, score_table
+from src.data import TZ, load_from_api, load_from_csv, to_hourly
+from src.model import feature_importance
 
-# =============================================================================
-# 3. CHARGEMENT DES DONNÉES
-# =============================================================================
-@st.cache_data  # Cache les données pour éviter rechargement à chaque interaction
-def load_data():
-    """
-    Charge le fichier CSV et convertit la colonne Date en datetime
-    """
-    df = pd.read_csv('data.csv', sep=';')  # Séparateur = point-virgule
-    df['Date - Heure'] = pd.to_datetime(df['Date - Heure'])  # Conversion date
-    return df.sort_values('Date - Heure').reset_index(drop=True)  # Tri chronologique
+st.set_page_config(page_title="Dashboard énergétique RTE France", layout="wide")
 
-df = load_data()  # Chargement des données
+LABELS = {
+    "consommation": "Consommation", "prevision_j1": "Prévision J-1 RTE",
+    "nucleaire": "Nucléaire", "gaz": "Gaz", "charbon": "Charbon", "fioul": "Fioul",
+    "eolien": "Éolien", "solaire": "Solaire", "hydraulique": "Hydraulique",
+    "bioenergies": "Bioénergies",
+}
 
-# =============================================================================
-# 4. FILTRES LATÉRAUX - Sélection de la période
-# =============================================================================
-st.sidebar.header("Filtres")
 
-# Liste des périodes prédéfinies
-preset = st.sidebar.selectbox(
-    "Periode", 
-    ["Tout", "Aujourd'hui", "Hier", "7 derniers jours", "30 derniers jours", "Personnalisé"], 
-    index=3
-)
+# ---------------------------------------------------------------------------
+# Chargement (mis en cache)
+# ---------------------------------------------------------------------------
+@st.cache_data(ttl=3600, show_spinner="Téléchargement des données éCO2mix…")
+def get_api_data(start: date, end: date) -> pd.DataFrame:
+    return to_hourly(load_from_api(start, end))
 
-# Dates min et max du dataset
-min_date = df['Date - Heure'].min().date()
-max_date = df['Date - Heure'].max().date()
 
-# =============================================================================
-# 5. APPLICATION DES FILTRES
-# =============================================================================
-import datetime as datetime  # Pour calculate les dates relatives
+@st.cache_data(show_spinner="Lecture du fichier…")
+def get_csv_data(file) -> pd.DataFrame:
+    return to_hourly(load_from_csv(file))
 
-if preset == "Aujourd'hui":
-    #=Aujourd'hui = dernière date
-    date_range = [max_date, max_date]
-elif preset == "Hier":
-    #Hier =max_date - 1 jour
-    date_range = [max_date - datetime.timedelta(days=1), max_date - datetime.timedelta(days=1)]
-elif preset == "7 derniers jours":
-    #max - 6 jours
-    date_range = [max_date - datetime.timedelta(days=6), max_date]
-elif preset == "30 derniers jours":
-    #max - 29 jours
-    date_range = [max_date - datetime.timedelta(days=29), max_date]
-elif preset == "Tout":
-    #Toutes les dates dispo
-    date_range = [min_date, max_date]
+
+@st.cache_data(show_spinner="Backtest en cours (réentraînements successifs)…")
+def get_backtest(df: pd.DataFrame, n_days: int, retrain_every: int, calibrate: bool):
+    return rolling_backtest(df, n_days=n_days, retrain_every=retrain_every, calibrate=calibrate)
+
+
+@st.cache_data(show_spinner="Entraînement et prévision J+1…")
+def get_forecast(df: pd.DataFrame, calibrate: bool):
+    day, pred, models = forecast_next_day(df, calibrate=calibrate)
+    return day, pred, feature_importance(models), models.get("correction", 0.0)
+
+
+def local_index(df: pd.DataFrame) -> pd.DataFrame:
+    out = df.copy()
+    out.index = out.index.tz_convert(TZ)
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Barre latérale
+# ---------------------------------------------------------------------------
+st.sidebar.header("Source des données")
+source = st.sidebar.radio("Source", ["API éCO2mix RTE", "CSV éCO2mix (secours)"])
+
+df = None
+if source == "API éCO2mix RTE":
+    months = st.sidebar.slider("Historique chargé (mois)", 6, 36, 18)
+    end = date.today() + timedelta(days=1)
+    try:
+        df = get_api_data(end - timedelta(days=30 * months), end)
+    except Exception as exc:  # message lisible plutôt qu'une trace complète
+        st.title("Dashboard énergétique RTE France")
+        st.error(f"API éCO2mix injoignable : {exc}")
+        st.info("Réessayez plus tard, ou passez en mode « CSV éCO2mix (secours) » dans la barre latérale.")
+        st.stop()
 else:
-    #Mode personnalisé - выбор manuel
-    date_range = st.sidebar.date_input("Dates", [min_date, max_date])
+    up = st.sidebar.file_uploader("CSV éCO2mix national", type=["csv"])
+    if up is not None:
+        df = get_csv_data(up)
 
-# Application du filtre
-if len(date_range) == 2:
-    mask = (df['Date - Heure'].dt.date >= date_range[0]) & (df['Date - Heure'].dt.date <= date_range[1])
-    df_filtered = df.loc[mask].copy()
-else:
-    #Pas de filtre
-    df_filtered = df
+if df is None or df.empty:
+    st.title("Dashboard énergétique RTE France")
+    st.info("Importez un CSV éCO2mix dans la barre latérale.")
+    st.stop()
 
-# =============================================================================
-# 6. EN-TÊTE ET KPI - Indicateurs clés
-# =============================================================================
-st.title("Analyse Interactive - RTE France")
-st.caption(f"Données: {df_filtered['Date - Heure'].min().strftime('%Y-%m-%d')} → {df_filtered['Date - Heure'].max().strftime('%Y-%m-%d')} | {len(df_filtered)} enregistrements")
+st.sidebar.header("Modèle")
+calibrate = st.sidebar.checkbox("Calibration conforme de l'intervalle (CQR)", value=True)
+n_days = st.sidebar.slider("Jours de backtest", 7, 60, 28)
+retrain_every = st.sidebar.select_slider("Réentraînement tous les … jours", [1, 3, 7, 14], value=7)
+threshold = st.sidebar.slider("Seuil d'anomalie (|z| robuste)", 2.5, 6.0, 3.5, 0.5)
 
-# Calcul de la volatilité (Coefficient de Variation)
-# Formule: (Écart-type / Moyenne) × 100
-vol_cons = df_filtered['Consommation (MW)'].std() / df_filtered['Consommation (MW)'].mean() * 100
-vol_nucleaire = df_filtered['Nucléaire (MW)'].std() / df_filtered['Nucléaire (MW)'].mean() * 100
-vol_co2 = df_filtered['Taux de CO2 (g/kWh)'].std() / df_filtered['Taux de CO2 (g/kWh)'].mean() * 100
-
-# =============================================================================
-# AFFICHAGE DES KPI - Métriques principales
-# =============================================================================
-col_main1, col_main2, col_main3, col_main4 = st.columns(4)
-
-# Consommation totale (MW) - Moyenne sur la période
-col_main1.metric(
-    "Consommation", 
-    f"{df_filtered['Consommation (MW)'].mean():,.0f} MW"
+# ---------------------------------------------------------------------------
+# En-tête
+# ---------------------------------------------------------------------------
+dfl = local_index(df)
+st.title("Dashboard énergétique RTE France")
+st.caption(
+    f"{dfl.index.min():%d/%m/%Y} → {dfl.index.max():%d/%m/%Y %H:%M} (heure de Paris) · "
+    f"{len(df):,} heures · source : {source}".replace(",", " ")
 )
 
-# Production nucleaire (base du mix francais)
-col_main2.metric(
-    "Nucleaire", 
-    f"{df_filtered['Nucléaire (MW)'].mean():,.0f} MW"
+last7 = dfl[dfl.index >= dfl.index.max() - pd.Timedelta(days=7)]
+k1, k2, k3, k4 = st.columns(4)
+k1.metric("Consommation moyenne (7 j)", f"{last7['consommation'].mean():,.0f} MW".replace(",", " "))
+k2.metric("Pointe (7 j)", f"{last7['consommation'].max():,.0f} MW".replace(",", " "))
+if "nucleaire" in dfl:
+    k3.metric("Part nucléaire (7 j)", f"{100 * last7['nucleaire'].sum() / last7['consommation'].sum():.0f} %")
+if "taux_co2" in dfl:
+    k4.metric("CO₂ moyen (7 j)", f"{last7['taux_co2'].mean():.0f} g/kWh")
+
+tab_expl, tab_prev, tab_bt, tab_ano = st.tabs(
+    ["Analyse", "Prévision J+1", "Backtest", "Anomalies"]
 )
 
-# Énergies renouvelables (Eolien + Solaire + Hydraulique)
-col_main3.metric(
-    "ENR", 
-    f"{df_filtered[['Eolien (MW)', 'Solaire (MW)', 'Hydraulique (MW)']].sum(axis=1).mean():,.0f} MW"
-)
+# ---------------------------------------------------------------------------
+# Onglet 1 : analyse descriptive
+# ---------------------------------------------------------------------------
+with tab_expl:
+    window = st.select_slider("Fenêtre affichée", ["7 jours", "30 jours", "90 jours", "Tout"], "30 jours")
+    days = {"7 jours": 7, "30 jours": 30, "90 jours": 90}.get(window)
+    view = dfl if days is None else dfl[dfl.index >= dfl.index.max() - pd.Timedelta(days=days)]
 
-# Émissions CO2 (grammes par kWh)
-col_main4.metric(
-    "CO2", 
-    f"{df_filtered['Taux de CO2 (g/kWh)'].mean():.0f} g/kWh"
-)
-
-# =============================================================================
-# AFFICHAGE DE LA VOLATILITÉ - Mesure de variabilité
-# =============================================================================
-col_v1, col_v2, col_v3 = st.columns(3)
-
-# Volatilité de la consommation
-col_v1.metric(
-    "Vol. Consommation", 
-    f"{vol_cons:.1f}%"
-)
-
-# Volatilité nucleaire
-col_v2.metric(
-    "Vol. Nucleaire", 
-    f"{vol_nucleaire:.1f}%"
-)
-
-# Volatilité des émissions CO2
-col_v3.metric(
-    "Vol. CO2", 
-    f"{vol_co2:.1f}%"
-)
-
-# =============================================================================
-# EXPLICATION DE LA VOLATILITÉ
-# =============================================================================
-st.caption("""
-**Formule Volatilité (%):** Vol = (Écart-type / Moyenne) × 100
-
-Interprétation:
-- < 10% : Stable (faible variabilité)
-- 10-20% : Modérée 
-- > 20% : Volatile (forte variabilité)
-""")
-
-# =============================================================================
-# 7. ONGLETS - Différentes vues d'analyse
-# =============================================================================
-tab1, tab2, tab3, tab4, tab5 = st.tabs([
-    "Consommation", 
-    "Mix Energetique", 
-    "CO2", 
-    "Echanges", 
-    "Donnees"
-])
-
-# =============================================================================
-# ONGLET 1: CONSOMMATION VS PRÉVISION
-# =============================================================================
-with tab1:
-    st.subheader("Consommation vs Prévision")
-    
-    # Création du graphique vide
     fig = go.Figure()
-    
-    # Courbe 1: Consommation réelle
-    fig.add_trace(go.Scatter(
-        x=df_filtered['Date - Heure'], 
-        y=df_filtered['Consommation (MW)'], 
-        name='Consommation réelles', 
-        line=dict(color='#1f77b4', width=2)
-    ))
-    
-    # Courbe 2: Prévision J (faite la veille)
-    fig.add_trace(go.Scatter(
-        x=df_filtered['Date - Heure'], 
-        y=df_filtered['Prévision J (MW)'], 
-        name='Prévision J', 
-        line=dict(color='#ff7f0e', width=2, dash='dot')
-    ))
-    
-    # Configuration du graphique
-    fig.update_layout(
-        xaxis_title="Date", 
-        yaxis_title="MW (Mégawatts)", 
-        hovermode="x unified",  # Afficher les deux valeurs au survol
-        height=400
-    )
-    st.plotly_chart(fig, use_container_width=True)
-    
-    # -------------------------------------------------------------------------
-    # Sous-graphiques: Distribution et Erreur
-    # -------------------------------------------------------------------------
-    col1, col2 = st.columns(2)
-    
-    with col1:
-        st.subheader("Distribution Consommation")
-        # Histogramme de la consommation
-        fig_hist = px.histogram(
-            df_filtered, 
-            x="Consommation (MW)", 
-            nbins=30, 
-            color_discrete_sequence=['#1f77b4']
-        )
-        fig_hist.update_layout(height=300, showlegend=False)
-        st.plotly_chart(fig_hist, use_container_width=True)
-        
-    with col2:
-        st.subheader("Erreur de Prévision")
-        # Calcul: Réelle - Prévision
-        df_filtered['Erreur'] = df_filtered['Consommation (MW)'] - df_filtered['Prévision J (MW)']
-        
-        # Histogramme des erreurs
-        fig_err = px.histogram(
-            df_filtered, 
-            x="Erreur", 
-            nbins=30, 
-            color_discrete_sequence=['#9467bd']
-        )
-        fig_err.update_layout(height=300, showlegend=False)
-        st.plotly_chart(fig_err, use_container_width=True)
-        
-        # Métriques d'erreur
-        # MAE = Mean Absolute Error (erreur absolue moyenne)
-        mae = df_filtered['Erreur'].abs().mean()
-        # RMSE = Root Mean Square Error
-        rmse = (df_filtered['Erreur']**2).mean()**0.5
-        st.caption(f"MAE: {mae:,.0f} MW | RMSE: {rmse:,.0f} MW")
+    fig.add_scatter(x=view.index, y=view["consommation"], name="Consommation réalisée")
+    if "prevision_j1" in view:
+        fig.add_scatter(x=view.index, y=view["prevision_j1"], name="Prévision J-1 RTE",
+                        line=dict(dash="dot"))
+    fig.update_layout(height=380, yaxis_title="MW", hovermode="x unified")
+    st.plotly_chart(fig, width="stretch")
 
-# =============================================================================
-# ONGLET 2: MIX ÉNERGÉTIQUE
-# =============================================================================
-with tab2:
-    st.subheader("Mix Énergétique")
-    
-    # Liste des sources d'énergie
-    energy_sources = [
-        'Nucléaire (MW)', 
-        'Gaz (MW)', 
-        'Eolien (MW)', 
-        'Solaire (MW)', 
-        'Hydraulique (MW)'
-    ]
-    
-    # Graphique empilé (stack) - chaque source s'ajoute à la précédente
+    sources = [c for c in ["nucleaire", "hydraulique", "eolien", "solaire", "bioenergies",
+                           "gaz", "charbon", "fioul"] if c in view]
+    if sources:
+        c1, c2 = st.columns([2, 1])
+        with c1:
+            st.subheader("Mix de production")
+            daily = view[sources].resample("D").mean()
+            fig = px.area(daily.rename(columns=LABELS), labels={"value": "MW moyen", "variable": ""})
+            fig.update_layout(height=340)
+            st.plotly_chart(fig, width="stretch")
+        with c2:
+            st.subheader("Profil horaire moyen")
+            prof = view.groupby([view.index.dayofweek >= 5, view.index.hour])["consommation"].mean()
+            prof = prof.rename_axis(["week_end", "heure"]).reset_index()
+            prof["jour"] = prof["week_end"].map({False: "Semaine", True: "Week-end"})
+            fig = px.line(prof, x="heure", y="consommation", color="jour",
+                          labels={"consommation": "MW", "jour": ""})
+            fig.update_layout(height=340)
+            st.plotly_chart(fig, width="stretch")
+
+# ---------------------------------------------------------------------------
+# Onglet 2 : prévision J+1
+# ---------------------------------------------------------------------------
+with tab_prev:
+    day, pred, importance, correction = get_forecast(df, calibrate)
+    predl = local_index(pred)
+    hist = dfl[dfl.index >= predl.index.min() - pd.Timedelta(days=3)]
+
+    jours = ["lundi", "mardi", "mercredi", "jeudi", "vendredi", "samedi", "dimanche"]
+    d = pd.Timestamp(day)
+    st.subheader(f"Prévision de la consommation du {jours[d.dayofweek]} {d:%d/%m/%Y}")
+    st.caption(
+        "Prévision émise à 00:00 avec les seules données disponibles à cet instant. "
+        "Bande : intervalle de prédiction à 80 % [q10, q90]"
+        + (f", élargi de {correction:,.0f} MW par calibration conforme." if calibrate else ".")
+    )
     fig = go.Figure()
-    for source in energy_sources:
-        fig.add_trace(go.Scatter(
-            x=df_filtered['Date - Heure'], 
-            y=df_filtered[source], 
-            stackgroup='one',  # Empilage des courbes
-            name=source.replace(' (MW)', ''),  # Nom sans (MW)
-            line=dict(width=0.5), 
-            fill='tonexty'  # Remplir jusqu'à la courbe précédente
-        ))
-    fig.update_layout(
-        yaxis_title="MW", 
-        hovermode="x unified", 
-        height=400, 
-        legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1)
-    )
-    st.plotly_chart(fig, use_container_width=True)
-    
-    # -------------------------------------------------------------------------
-    # Répartition et Comparaison
-    # -------------------------------------------------------------------------
-    col1, col2 = st.columns(2)
-    
-    with col1:
-        st.subheader("Répartition Moyenne")
-        # Calcul des moyennes
-        avg_values = {s.replace(' (MW)', ''): df_filtered[s].mean() for s in energy_sources}
-        
-        # Diagramme circulaire
-        fig_pie = px.pie(
-            names=list(avg_values.keys()), 
-            values=list(avg_values.values()), 
-            color_discrete_sequence=px.colors.qualitative.Set2
-        )
-        fig_pie.update_layout(height=300)
-        st.plotly_chart(fig_pie, use_container_width=True)
-        
-    with col2:
-        st.subheader("Part Renewables vs Nucléaire vs Fossile")
-        # Calcul des totaux
-        df_filtered['Renouvelables'] = df_filtered[['Eolien (MW)', 'Solaire (MW)', 'Hydraulique (MW)']].sum(axis=1)
-        df_filtered['Fossile'] = df_filtered[['Fioul (MW)', 'Charbon (MW)', 'Gaz (MW)']].sum(axis=1)
-        
-        # Graphique en barres empilées
-        fig_bar = go.Figure(data=[
-            go.Bar(
-                name='Nucléaire', 
-                x=df_filtered['Date - Heure'].dt.date, 
-                y=df_filtered['Nucléaire (MW)'], 
-                marker_color='#d62728'
-            ),
-            go.Bar(
-                name='Renouvelables', 
-                x=df_filtered['Date - Heure'].dt.date, 
-                y=df_filtered['Renouvelables'], 
-                marker_color='#2ca02c'
-            ),
-            go.Bar(
-                name='Fossile', 
-                x=df_filtered['Date - Heure'].dt.date, 
-                y=df_filtered['Fossile'], 
-                marker_color='#ff7f0e'
-            )
-        ])
-        fig_bar.update_layout(barmode='stack', height=300, xaxis_title="Date", yaxis_title="MW")
-        st.plotly_chart(fig_bar, use_container_width=True)
+    fig.add_scatter(x=hist.index, y=hist["consommation"], name="Observé", line=dict(color="#1f77b4"))
+    fig.add_scatter(x=predl.index, y=predl["q90"], line=dict(width=0), showlegend=False, hoverinfo="skip")
+    fig.add_scatter(x=predl.index, y=predl["q10"], fill="tonexty", line=dict(width=0),
+                    fillcolor="rgba(255,127,14,0.2)", name="Intervalle 80 %")
+    fig.add_scatter(x=predl.index, y=predl["q50"], name="Prévision médiane", line=dict(color="#ff7f0e"))
+    if "rte_j1" in predl and predl["rte_j1"].notna().any():
+        fig.add_scatter(x=predl.index, y=predl["rte_j1"], name="Prévision J-1 RTE",
+                        line=dict(dash="dot", color="gray"))
+    fig.update_layout(height=420, yaxis_title="MW", hovermode="x unified")
+    st.plotly_chart(fig, width="stretch")
 
-# =============================================================================
-# ONGLET 3: ÉMISSIONS CO2
-# =============================================================================
-with tab3:
-    st.subheader("Émissions CO2 (g/kWh)")
-    
-    # Graphique aire
-    fig = px.area(
-        df_filtered, 
-        x='Date - Heure', 
-        y='Taux de CO2 (g/kWh)', 
-        color_discrete_sequence=['#9467bd']
-    )
-    fig.update_layout(height=400, hovermode="x unified")
-    st.plotly_chart(fig, use_container_width=True)
-    
-    st.subheader("Corrélation entre les variables")
-    # Matrice de corrélation
-    df_corr = df_filtered[
-        ['Consommation (MW)', 'Nucléaire (MW)', 'Gaz (MW)', 
-         'Eolien (MW)', 'Solaire (MW)', 'Taux de CO2 (g/kWh)']
-    ].corr()
-    
-    # Heatmap
-    fig_heat = px.imshow(
-        df_corr, 
-        text_auto=True, 
-        color_continuous_scale='RdBu_r',  # Rouge=negatif, Bleu=positif
-        zmin=-1, zmax=1
-    )
-    fig_heat.update_layout(height=350)
-    st.plotly_chart(fig_heat, use_container_width=True)
-    
-    st.caption("""
-    Interprétation heatmap:
-    - +1 : Corrélation positive forte (variables évoluent ensemble)
-    - -1 : Corrélation négative (variables évoluent en sens inverse)
-    - 0 : Aucune corrélation
-    """)
+    c1, c2 = st.columns([1, 1])
+    with c1:
+        st.markdown("**Prévision horaire**")
+        table = predl[["q10", "q50", "q90"]].round(0).astype(int)
+        table.index = table.index.strftime("%H:%M")
+        st.dataframe(table, width="stretch", height=300)
+    with c2:
+        st.markdown("**Variables les plus utiles au modèle (gain, %)**")
+        fig = px.bar(importance.head(10)[::-1], orientation="h", labels={"value": "%", "index": ""})
+        fig.update_layout(height=300, showlegend=False)
+        st.plotly_chart(fig, width="stretch")
 
-# =============================================================================
-# ONGLET 4: ÉCHANGES TRANSFRONTALIERS
-# =============================================================================
-with tab4:
-    st.subheader("Échanges Transfrontaliers")
-    
-    # Liste des pays voisins
-    import_cols = [
-        'Ech. comm. Italie (MW)', 
-        'Ech. comm. Angleterre (MW)', 
-        'Ech. comm. Espagne (MW)', 
-        'Ech. comm. Suisse (MW)', 
-        'Ech. comm. Allemagne-Belgique (MW)'
-    ]
-    
-    # Sélection multiple des pays à afficher
-    selected_countries = st.multiselect(
-        "Pays", 
-        [c.replace('Ech. comm. ', '').replace(' (MW)', '') for c in import_cols], 
-        default=["Angleterre", "Suisse"]
+# ---------------------------------------------------------------------------
+# Onglet 3 : backtest
+# ---------------------------------------------------------------------------
+with tab_bt:
+    try:
+        bt = get_backtest(df, n_days, retrain_every, calibrate)
+    except ValueError as exc:
+        st.warning(str(exc))
+        st.stop()
+    st.subheader(f"Backtest à origine glissante sur {n_days} jours")
+    st.caption(
+        "Chaque jour est prévu par un modèle entraîné uniquement sur le passé. "
+        "La prévision J-1 de RTE intègre la météo : c'est une référence haute, pas un concurrent à armes égales."
     )
-    
-    # Graphique temporel
+    st.dataframe(score_table(bt).style.format("{:,.1f}"), width="stretch")
+    scores = interval_scores(bt)
+    cols = st.columns(len(scores))
+    for col, (name, value) in zip(cols, scores.items()):
+        col.metric(name, f"{value:,.1f}".replace(",", " "))
+
+    btl = local_index(bt)
     fig = go.Figure()
-    for col in import_cols:
-        country = col.replace('Ech. comm. ', '').replace(' (MW)', '')
-        if country in selected_countries:
-            fig.add_trace(go.Scatter(
-                x=df_filtered['Date - Heure'], 
-                y=df_filtered[col], 
-                name=country, 
-                line=dict(width=2)
-            ))
-    
-    # Ligne horizontale à 0
-    fig.add_hline(y=0, line_dash="dash", line_color="gray")
-    fig.update_layout(height=350, hovermode="x unified", yaxis_title="MW")
-    st.plotly_chart(fig, use_container_width=True)
-    
-    st.caption("""
-    Signification:
-    - Valeur positive (+) = Export: la France vend de l'électricité au pays
-    - Valeur négative (-) = Import: la France achète de l'électricité du pays
-    """)
-    
-    # -------------------------------------------------------------------------
-    # Statistiques par pays
-    # -------------------------------------------------------------------------
-    col1, col2 = st.columns(2)
-    
-    with col1:
-        st.subheader("Moyenne par Pays")
-        mean_ex = {c.replace('Ech. comm. ', '').replace(' (MW)', ''): df_filtered[c].mean() for c in import_cols}
-        fig_box = px.bar(
-            x=list(mean_ex.keys()), 
-            y=list(mean_ex.values()), 
-            color=list(mean_ex.keys()), 
-            color_discrete_sequence=px.colors.qualitative.Set1
-        )
-        fig_box.update_layout(height=300, showlegend=False, yaxis_title="MW")
-        st.plotly_chart(fig_box, use_container_width=True)
-        
-    with col2:
-        st.subheader("Volatilité (Écart-type)")
-        std_ex = {c.replace('Ech. comm. ', '').replace(' (MW)', ''): df_filtered[c].std() for c in import_cols}
-        fig_std = px.bar(
-            x=list(std_ex.keys()), 
-            y=list(std_ex.values()), 
-            color=list(std_ex.keys()), 
-            color_discrete_sequence=px.colors.qualitative.Pastel1
-        )
-        fig_std.update_layout(height=300, showlegend=False, yaxis_title="MW")
-        st.plotly_chart(fig_std, use_container_width=True)
+    fig.add_scatter(x=btl.index, y=btl["q90"], line=dict(width=0), showlegend=False, hoverinfo="skip")
+    fig.add_scatter(x=btl.index, y=btl["q10"], fill="tonexty", line=dict(width=0),
+                    fillcolor="rgba(255,127,14,0.2)", name="Intervalle 80 %")
+    fig.add_scatter(x=btl.index, y=btl["reel"], name="Observé", line=dict(color="#1f77b4"))
+    fig.add_scatter(x=btl.index, y=btl["q50"], name="Prévision médiane", line=dict(color="#ff7f0e"))
+    fig.update_layout(height=400, yaxis_title="MW", hovermode="x unified")
+    st.plotly_chart(fig, width="stretch")
 
-# =============================================================================
-# ONGLET 5: DONNÉES BRUTES
-# =============================================================================
-with tab5:
-    st.subheader("Données Brutes")
-    
-    # Sélection des colonnes à afficher
-    cols_select = st.multiselect(
-        "Colonnes à afficher", 
-        df.columns.tolist(), 
-        default=['Date - Heure', 'Consommation (MW)', 'Prévision J (MW)', 'Nucléaire (MW)', 'Taux de CO2 (g/kWh)']
-    )
-    
-    # Affichage du dataframe
-    st.dataframe(df_filtered[cols_select], use_container_width=True)
-    
-    # Bouton de téléchargement CSV
-    st.download_button(
-        "Telecharger CSV", 
-        df_filtered[cols_select].to_csv(index=False), 
-        "rte_data.csv", 
-        "text/csv"
-    )
+    err = btl.assign(erreur_abs=(btl["reel"] - btl["q50"]).abs())
+    by_hour = err.groupby(err.index.hour)["erreur_abs"].mean()
+    fig = px.bar(by_hour, labels={"value": "MAE (MW)", "index": "Heure"}, title="Erreur absolue moyenne par heure")
+    fig.update_layout(height=300, showlegend=False)
+    st.plotly_chart(fig, width="stretch")
 
-# =============================================================================
-# 8. PIED DE PAGE - Informations
-# =============================================================================
+# ---------------------------------------------------------------------------
+# Onglet 4 : anomalies
+# ---------------------------------------------------------------------------
+with tab_ano:
+    an = local_index(detect_anomalies(bt, threshold))
+    flagged = an[an["anomalie"]]
+    st.subheader(f"{len(flagged)} heure(s) anormale(s) sur la période de backtest")
+    st.caption(
+        "Anomalie : écart à la prévision médiane dont le z-score robuste (médiane, MAD) dépasse "
+        f"{threshold}. Sortir de l'intervalle 80 % ne suffit pas : cela arrive 1 heure sur 5 par construction."
+    )
+    fig = go.Figure()
+    fig.add_scatter(x=an.index, y=an["reel"], name="Observé", line=dict(color="#1f77b4"))
+    fig.add_scatter(x=an.index, y=an["q50"], name="Prévision médiane", line=dict(color="#ff7f0e", dash="dot"))
+    fig.add_scatter(x=flagged.index, y=flagged["reel"], mode="markers", name="Anomalie",
+                    marker=dict(color="red", size=10, symbol="x"))
+    fig.update_layout(height=400, yaxis_title="MW", hovermode="x unified")
+    st.plotly_chart(fig, width="stretch")
+    if not flagged.empty:
+        show = flagged[["reel", "q50", "residu", "z_robuste", "sens"]].round(1)
+        show.index = show.index.strftime("%d/%m/%Y %H:%M")
+        st.dataframe(show, width="stretch")
+
 st.sidebar.markdown("---")
-st.sidebar.markdown("**À propos**")
-st.sidebar.info("""
-Données RTE France
-Réseau de Transport d'Électricité
-
-Source: Open Data Réseaux Énergies
-https://odre.opendatasoft.com
-""")
+st.sidebar.caption("Données : RTE, éCO2mix, via Open Data Réseaux Énergies (ODRÉ).")
